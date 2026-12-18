@@ -194,12 +194,14 @@ def test_topstar_session_attempts_servo_off_before_disconnect_even_on_failure(fa
     assert not sdk.named("set_system_mode")
 
 
-def test_topstar_factory_and_read_only_preflight_never_enable_or_disable():
+def test_topstar_factory_and_read_only_pose_never_enable_or_disable():
     sdk = FakeX5()
     sdk.state.mode, sdk.state.enable = 3, 0
     with topstar(sdk) as robot:
-        with robot.linear_path_checker() as check:
-            check(([310, 35, 455, 10, 20, 30],))
-    assert sdk.named("cnvrt_j") and sdk.named("disconnect")
+        np.testing.assert_allclose(robot.pose, [300, 25, 450, 10, 20, 30])
+        for arm in (robot, robot.controller):
+            assert not hasattr(arm, "check_linear_targets")
+            assert not hasattr(arm, "linear_path_checker")
+    assert not sdk.named("cnvrt_j") and sdk.named("disconnect")
     for name in ("enable_servo", "set_system_mode", "movl", "movj", "movc"):
         assert not sdk.named(name)

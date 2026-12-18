@@ -399,7 +399,7 @@ class TopstarControllerTests(unittest.TestCase):
         assert_allclose(target.pose.tolist()[6:], (7, 8, 9))
         self.assertEqual(target.cfg, (1, 0, 1, 1))
 
-    def test_linear_target_conversion_ik_and_commanded_state(self):
+    def test_linear_target_conversion_and_settled_joint_state(self):
         controller = self.controller(command_speed=12)
         target = euler2quat((310, 35, 455, -15, 25, 40))
         controller.move_linear(target)
@@ -407,9 +407,9 @@ class TopstarControllerTests(unittest.TestCase):
         self.assertEqual((args[1].uf, args[1].tf), (0, 0))
         assert_allclose(args[1].pose.tolist()[:6], (310, 35, 455, -15, 25, 40), atol=1e-10)
         self.assertEqual(args[2].vel, 12)
-        self.assertEqual(self.sdk.named('cnvrt_j')[-1][1][2], 1)
+        self.assertFalse(self.sdk.named('cnvrt_j'))
         assert_allclose(controller.commanded_pose, target, atol=1e-10)
-        assert_allclose(controller.commanded_joint_angles, self.sdk.ik_joints.tolist()[:6])
+        assert_allclose(controller.commanded_joint_angles, self.sdk.joints.tolist()[:6])
 
     def test_linear_wrist_option_changes_only_the_sdk_wrist_field(self):
         robot = SyncRobot(self.controller(command_speed=12, command_acceleration=5,
@@ -435,31 +435,29 @@ class TopstarControllerTests(unittest.TestCase):
             controller.move_linear(target, wrist=2)
         self.assertFalse(self.sdk.named('movl'))
 
-    def test_linear_retract_can_cross_a_turn_boundary_without_a_full_rotation(self):
+    def test_linear_retract_leaves_the_controller_configuration_unchanged(self):
         controller = self.controller(joint_limits=[(-360, 360)] * 6)
         self.sdk.joints = FakeJoint(j6=-193.8)
         self.sdk.point.cfg = (0, 0, -1, 0)
-        target = (310, 35, 455, -15, 25, 40)
-        with patch.object(self.sdk, 'cnvrt_j', side_effect=[FakeJoint(j6=-533.6), FakeJoint(j6=-173.6)]), \
-                patch.object(self.sdk, 'cnvrt_p', return_value=FakePoint(target, cfg=(0, 0, 0, 0))):
-            controller.move_linear(euler2quat(target))
-        self.assertEqual(self.last_motion('movl')[1].cfg, (0, 0, 0, 0))
-        self.assertAlmostEqual(controller.commanded_joint_angles[5], -173.6)
+        self.sdk.ik_joints = FakeJoint(j6=-533.6)
+        controller.move_linear(euler2quat((310, 35, 455, -15, 25, 40)))
+        self.assertEqual(self.last_motion('movl')[1].cfg, (0, 0, -1, 0))
+        self.assertFalse(self.sdk.named('cnvrt_j'))
+        self.assertFalse(self.sdk.named('cnvrt_p'))
+        self.assertAlmostEqual(controller.commanded_joint_angles[5], -193.8)
 
-    def test_linear_preflight_accepts_80_degree_change_and_rejects_a_real_joint_limit(self):
+    def test_native_move_detects_a_real_out_of_range_readback(self):
         controller = self.controller(joint_limits=[(-360, 360)] * 6)
         target = euler2quat((310, 35, 455, -15, 25, 40))
-        self.sdk.joints = FakeJoint(j6=-100)
-        self.sdk.ik_joints = FakeJoint(j6=-180)
-        controller.check_linear_targets([target])
-
         self.sdk.joints = FakeJoint(j6=346)
-        self.sdk.ik_joints = FakeJoint(j6=366)
-        with self.assertRaisesRegex(TopstarMotionError, 'preflight target 1: .*J6=366'):
-            controller.check_linear_targets([target])
-        with self.assertRaisesRegex(TopstarMotionError, 'J6=366'):
+        self.sdk.wait_callback = lambda: setattr(self.sdk, "joints", FakeJoint(j6=366))
+        with self.assertRaisesRegex(TopstarMotionError, 'Measured joint position .*J6=366'):
             controller.move_linear(target)
-        self.assertFalse(self.sdk.named('movl'))
+        self.assertTrue(self.sdk.named('abort'))
+        self.assertFalse(self.sdk.named('cnvrt_j'))
+        with self.assertRaises(TopstarStateError):
+            controller.move_linear(target)
+        self.assertEqual(len(self.sdk.named('movl')), 1)
 
     def test_circular_passes_distinct_via_end_and_additional_data_in_fifth_slot(self):
         controller = self.controller()
@@ -733,6 +731,19 @@ class TopstarControllerTests(unittest.TestCase):
         self.assertFalse(controller.last_motion_completed)
         self.assertTrue(self.sdk.named('abort'))
 
+    def test_default_deadline_allows_slow_moves_until_150_seconds(self):
+        controller = TopstarController(ip='192.0.2.10', sdk=self.sdk, euler_axes='sxyz')
+        self.controllers.append(controller)
+        with patch('cri.topstar.topstar_controller.time.monotonic', return_value=0.) as clock:
+            # The SDK reports the same completion twice during confirmation.
+            self.sdk.move_state_callback = lambda: setattr(clock, 'return_value', 149.)
+            controller.move_joints([0] * 6)
+            self.assertTrue(controller.last_motion_completed)
+            self.sdk.move_state_callback = lambda: setattr(clock, 'return_value', 149. + 150.)
+            with self.assertRaisesRegex(TopstarTimeoutError, r'150\.0 s'):
+                controller.move_joints([0] * 6)
+        self.assertTrue(self.sdk.named('abort'))
+
     def test_motion_timeout_aborts_and_latches_until_prepare(self):
         controller = self.controller(move_timeout=.005)
         self.sdk.default_move_state = 0
@@ -778,9 +789,9 @@ class TopstarControllerTests(unittest.TestCase):
         with self.assertRaises(TopstarStateError):
             _ = controller.commanded_pose
 
-    def test_ik_failure_does_not_submit_cartesian_motion(self):
-        controller = self.controller()
-        self.sdk.fail['cnvrt_j'] = RuntimeError('unreachable')
+    def test_missing_joint_estimate_does_not_submit_at_full_speed(self):
+        controller = self.controller(command_speed=50, native_linear_slowdown=True)
+        self.sdk.fail['cnvrt_j'] = RuntimeError('link interrupted')
         with self.assertRaises(TopstarError):
             controller.move_linear(euler2quat((310, 25, 450, 10, 20, 30)))
         self.assertFalse(self.sdk.named('movl'))

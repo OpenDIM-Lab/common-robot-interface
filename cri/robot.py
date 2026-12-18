@@ -547,18 +547,6 @@ class SyncRobot(Robot):
         previous = None if previous_pose is None else self._to_controller_pose(previous_pose)
         return approach(target, previous)
 
-    def check_linear_targets(self, poses):
-        """Check consecutive TCP targets using the controller's read-only IK."""
-        self._controller_call("check_linear_targets", [self._to_controller_pose(pose) for pose in poses])
-
-    @contextmanager
-    def linear_path_checker(self):
-        """Check successive TCP target groups without moving the robot."""
-        with self._controller_call("linear_path_checker") as check:
-            def check_tcp(poses):
-                check([self._to_controller_pose(pose) for pose in poses])
-            yield check_tcp
-
     def _to_controller_pose(self, pose):
         check_pose(pose)
         pose_q = euler2quat(pose, self._axes)

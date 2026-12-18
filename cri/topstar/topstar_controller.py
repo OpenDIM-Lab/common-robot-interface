@@ -45,7 +45,7 @@ class TopstarMotionError(TopstarError):
 
 
 class TopstarTargetError(TopstarMotionError, ValueError):
-    """A target violates an IK or joint constraint before motion submission."""
+    """A joint command or settled readback exceeds the configured joint limits."""
 
 
 class TopstarTimeoutError(TopstarMotionError, TimeoutError):
@@ -119,8 +119,10 @@ class TopstarController(RobotController):
 
     ``tool_index=0`` uses the immutable flange frame and fits SyncRobot's
     software TCP. Indices 1..16 opt into a controller-managed TCP.
-    ``wrist`` selects the approach policy only; ordinary ``move_linear`` keeps
-    its independent per-call wrist option and default.
+    MOVL submits the Cartesian point with the current configuration unchanged.
+    native_linear_slowdown=None keeps the per-call wrist setting. A bool uses
+    the configured wrist for every segment. True caps the speed at 10 percent
+    only when the estimated absolute J4 change exceeds j4_slowdown_deg.
     """
 
     _REQUIRED_API = (
@@ -133,10 +135,10 @@ class TopstarController(RobotController):
 
     def __init__(self, ip="192.168.1.6", *, sdk=None, euler_axes=None,
                  blend_radius=0, blend_mapping=None, tool_index=0,
-                 move_timeout=60, state_timeout=5, poll_interval=0.02,
+                 move_timeout=150, state_timeout=5, poll_interval=0.02,
                  link_timeout=2, retry_num=5, joint_limits=None,
                  command_speed=1, command_acceleration=1, command_deceleration=1,
-                 wrist=1):
+                 wrist=1, native_linear_slowdown=None, j4_slowdown_deg=150.):
         self._ip = str(ip)
         self._sdk = sdk
         self._handle = None
@@ -158,6 +160,10 @@ class TopstarController(RobotController):
         self._command_acceleration = _integer(command_acceleration, 1, 100, "command_acceleration (%)")
         self._command_deceleration = _integer(command_deceleration, 1, 100, "command_deceleration (%)")
         self._approach_wrist = _integer(wrist, 0, 1, "wrist")
+        if native_linear_slowdown is not None and type(native_linear_slowdown) is not bool:
+            raise ValueError("native_linear_slowdown must be a bool or None")
+        self._native_linear_slowdown = native_linear_slowdown
+        self._j4_slowdown_deg = _positive(j4_slowdown_deg, "j4_slowdown_deg")
         self._euler_axes = None if euler_axes is None else _axes(euler_axes)
         self._tool_index = _integer(tool_index, 0, 16, "tool_index")
         self._move_timeout = _positive(move_timeout, "move_timeout")
@@ -436,9 +442,9 @@ class TopstarController(RobotController):
             raise ValueError("Nonzero blend_radius needs an explicit calibrated blend_mapping entry")
         self._blend_radius = radius
 
-    def _additional(self, *, wrist=0):
+    def _additional(self, *, wrist=0, velocity=None):
         cnt = -1 if self.blend_radius == 0 else self._blend_mapping[self.blend_radius]
-        return self._sdk.MovPointAdd(vel=self.command_speed, cnt=cnt,
+        return self._sdk.MovPointAdd(vel=self.command_speed if velocity is None else velocity, cnt=cnt,
                                     acc=self._command_acceleration, dec=self._command_deceleration,
                                     offset=-2, toffset=-2, vision_num=-1,
                                     track_num=-1, wrist=wrist, inc=0, search=0, rtcp=0)
@@ -446,7 +452,7 @@ class TopstarController(RobotController):
     def _joint_values(self, joint):
         return _vector([getattr(joint, "j{}".format(i)) for i in range(1, 7)], 6, "X5 joints")
 
-    def _check_joints(self, values):
+    def _check_joints(self, values, *, feedback=False):
         values = _vector(values, 6, "joint_angles")
         if self._joint_limits is not None:
             low, high = self._joint_limits.T
@@ -454,7 +460,8 @@ class TopstarController(RobotController):
             if outside.size:
                 detail = ", ".join(f"J{i + 1}={values[i]:.3f} deg (allowed {low[i]:g}..{high[i]:g})"
                                    for i in outside)
-                raise TopstarTargetError(f"Joint target exceeds configured joint_limits: {detail}")
+                source = "Measured joint position" if feedback else "Joint target"
+                raise TopstarTargetError(f"{source} exceeds configured joint_limits: {detail}")
         return values
 
     @property
@@ -502,74 +509,6 @@ class TopstarController(RobotController):
         return self._sdk.Point(pose=target_pose, uf=0, tf=self._tool_index,
                                cfg=tuple(current.cfg))
 
-    def _resolve_linear_target(self, pose, current, seed):
-        target = self._target_point(pose, current)
-        locked = self._call("cnvrt_j", target, 1, seed)
-        values = self._joint_values(locked)
-        continuous = values.copy()
-        # Conf&Turn keeps the seed's turns even across a ±180-degree boundary.
-        # Choose the equivalent angle nearest the seed without changing arm shape.
-        axes = [0, 3, 5]
-        current_joints = self._joint_values(seed)
-        continuous[axes] += 360 * np.rint((current_joints[axes] - values[axes]) / 360)
-        continuous = self._check_joints(continuous)
-        if np.array_equal(continuous, values):
-            return target, continuous
-
-        data = {f"j{i + 1}": value for i, value in enumerate(continuous)}
-        data.update({key: getattr(locked, key) for key in ("e1", "e2", "e3")})
-        verified = self._call("cnvrt_p", self._sdk.Joint(**data), 0, self._tool_index)
-        verified_pose = x5_pose_to_quat(verified.pose, self._require_axes())
-        if (verified.uf != target.uf or verified.tf != target.tf or
-                verified.cfg[3] != target.cfg[3] or
-                np.linalg.norm(verified_pose[:3] - pose[:3]) > 1e-3 or
-                abs(np.dot(verified_pose[3:], pose[3:])) < 1 - 1e-9):
-            raise TopstarMotionError("X5 equivalent turn did not preserve the requested pose and arm configuration")
-        target = self._sdk.Point(pose=target.pose, uf=target.uf, tf=target.tf, cfg=tuple(verified.cfg))
-        confirmed = self._joint_values(self._call("cnvrt_j", target, 1, seed))
-        if not np.allclose(confirmed, continuous, atol=1e-4, rtol=0):
-            raise TopstarMotionError("X5 could not confirm the equivalent turn for the linear target")
-        return target, self._check_joints(confirmed)
-
-    @contextmanager
-    def linear_path_checker(self):
-        """Predict an ordered linear path from the current stationary joints."""
-        with self._exclusive():
-            self._require_idle()
-            current = self._world_point()
-            seed = self._call("get_cjoint")
-            initial = self._joint_values(seed)
-
-            def check(poses):
-                nonlocal current, seed
-                point, joint = current, seed
-                for index, pose in enumerate(poses, 1):
-                    point, joint = self._preview_linear_target(pose, point, joint, index)
-                current, seed = point, joint
-
-            yield check
-            self._require_idle()
-            if not np.allclose(self.joint_angles, initial, atol=0.05, rtol=0):
-                raise TopstarStateError("Robot position changed during the linear path check")
-
-    def _preview_linear_target(self, pose, point, seed, label):
-        try:
-            point, joints = self._resolve_linear_target(_quaternion_pose(pose), point, seed)
-        except TopstarTargetError as exc:
-            raise TopstarTargetError(f"Linear preflight target {label}: {exc}") from exc
-        except TopstarSDKError as exc:
-            # Only vendor IK and axis-limit errors can reject an individual candidate.
-            if exc.operation != "cnvrt_j" or exc.error_code not in (-120, -1021):
-                raise
-            self._require_idle()
-            raise TopstarTargetError(f"Linear preflight target {label}: {exc}") from exc
-        return point, self._sdk.Joint(*joints, point.pose.e1, point.pose.e2, point.pose.e3)
-
-    def check_linear_targets(self, poses):
-        """Check consecutive target inverse solutions without submitting motion."""
-        with self.linear_path_checker() as check:
-            check(poses)
-
     def _motion(self, build):
         with self._exclusive():
             if self._cancelled.is_set():
@@ -581,14 +520,17 @@ class TopstarController(RobotController):
                 with self._sdk_lock:
                     if self._cancelled.is_set():
                         raise TopstarMotionError("Motion cancelled before submission")
-                    # Recheck immediately before sending; IK can take time.
+                    # Recheck cabinet readiness immediately before submission.
                     self._require_idle(motion=True)
                     self._moving = True  # A failed SDK call may have partially sent a command.
                     self.last_motion_completed = False
                     self._call(operation, *args, **kwargs)
-                    self._commanded_joint_angles = joints.copy()
+                    self._commanded_joint_angles = None if joints is None else joints.copy()
                     self._commanded_pose = pose.copy()
                 self._wait_motion()
+                if joints is None:
+                    # Only settled feedback represents the turns chosen by X5.
+                    self._commanded_joint_angles = self._check_joints(self.joint_angles, feedback=True)
                 self.last_motion_completed = True
             except BaseException as exc:
                 self._commanded_joint_angles = None
@@ -627,6 +569,19 @@ class TopstarController(RobotController):
 
         self._motion(build)
 
+    def _native_linear_speed(self, target):
+        speed = self.command_speed
+        if not self._native_linear_slowdown or speed <= 10:
+            return speed
+        seed = self._call("get_cjoint")
+        # Use the signed J4 turn reported for the native Cartesian point.
+        # Neither wrap around 180 nor derive a new target or cfg from IK.
+        estimate = self._call("cnvrt_j", target, 1, seed)
+        delta_j4 = float(estimate.j4) - float(seed.j4)
+        if not math.isfinite(delta_j4):
+            raise TopstarStateError("X5 returned an invalid J4 travel estimate")
+        return 10 if abs(delta_j4) > self._j4_slowdown_deg else speed
+
     def move_linear(self, pose, elbow=None, *, wrist=0):
         if elbow is not None:
             raise ValueError("TRV007-710-S is a six-axis arm; elbow is unsupported")
@@ -634,9 +589,10 @@ class TopstarController(RobotController):
         wrist = _integer(wrist, 0, 1, "wrist")
 
         def build():
-            additional = self._additional(wrist=wrist)
-            target, joints = self._resolve_linear_target(pose, self._world_point(), self._call("get_cjoint"))
-            return "movl", (target,), {"additional_data": additional}, joints, pose
+            target = self._target_point(pose, self._world_point())
+            use_wrist = wrist if self._native_linear_slowdown is None else self._approach_wrist
+            additional = self._additional(wrist=use_wrist, velocity=self._native_linear_speed(target))
+            return "movl", (target,), {"additional_data": additional}, None, pose
 
         self._motion(build)
 
