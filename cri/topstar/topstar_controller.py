@@ -44,6 +44,20 @@ class TopstarMotionError(TopstarError):
     """A submitted motion was cancelled, lost, or did not finish normally."""
 
 
+class TopstarProcessInterrupted(TopstarMotionError):
+    """Blocking trajectory interrupted by a confirmed local process stop."""
+
+    def __init__(self, ticket):
+        self.ticket = ticket
+        super().__init__("X5 trajectory interrupted by local process monitor")
+
+
+class _ProcessStop:
+    def __init__(self):
+        self.ticket = object()
+        self.done = threading.Event()
+
+
 class TopstarTargetError(TopstarMotionError, ValueError):
     """A joint command or settled readback exceeds the configured joint limits."""
 
@@ -146,6 +160,10 @@ class TopstarController(RobotController):
         self._command_lock = threading.Lock()
         self._cancelled = threading.Event()
         self._stop_generation = 0
+        self._process_owner = None
+        self._process_stop = None
+        self._stop_notice = threading.Lock()
+        self._stops_pending = 0
         self._moving = False
         self._servo_active = False
         self._servo_error = None
@@ -192,9 +210,26 @@ class TopstarController(RobotController):
             if self._handle is None:
                 raise TopstarStateError("X5 controller is disconnected")
             try:
-                return getattr(self._sdk, operation)(self._handle, *args, **kwargs)
+                result = getattr(self._sdk, operation)(self._handle, *args, **kwargs)
+                if self._process_owner is not None and operation == "get_all_system_state":
+                    # An observed change permanently breaks continuity, even if
+                    # the next status frame reports normal operation again.
+                    if (result.link != 1 or result.alarm != 0 or result.enable != 1
+                            or result.mode != 100 or result.remote != 0
+                            or result.rgm_state != 0 or result.state not in (1, 3)
+                            or (self._process_stop is not None and self._process_stop.done.is_set()
+                                and not self._idle(result))):
+                        self._revoke_process_stop()
+                return result
             except Exception as exc:
+                if operation != "wait_move_done" or getattr(exc, "error_code", None) != -98:
+                    self._revoke_process_stop()
                 raise TopstarSDKError(operation, exc) from exc
+
+    def _revoke_process_stop(self):
+        """Called with _sdk_lock held. Never release the ordinary stop latch."""
+        self._process_owner = None
+        self._process_stop = None
 
     @contextmanager
     def _exclusive(self):
@@ -330,6 +365,7 @@ class TopstarController(RobotController):
         """
         with self._exclusive():
             with self._sdk_lock:
+                self._revoke_process_stop()
                 generation = self._stop_generation
             state = self._require_idle()
             if state.remote != 0:
@@ -348,7 +384,7 @@ class TopstarController(RobotController):
                 if self.system_state.enable != 1:
                     prepare_call("enable_servo", True)
                     self._wait_state(lambda s: s.enable == 1, "servo enable")
-                self._require_idle(motion=True)
+                prepared = self._require_idle(motion=True)
                 self._commanded_joint_angles = self.joint_angles
                 self._commanded_pose = self.pose if self._euler_axes is not None else None
                 with self._sdk_lock:
@@ -356,6 +392,8 @@ class TopstarController(RobotController):
                         raise TopstarMotionError("Preparation interrupted by stop/abort/close")
                     self._cancelled.clear()
                     self._servo_error = None
+                    if prepared.mode == 100:
+                        self._process_owner = threading.current_thread()
                 self.last_motion_completed = None
             except BaseException:
                 self._cancelled.set()
@@ -531,7 +569,15 @@ class TopstarController(RobotController):
                 if joints is None:
                     # Only settled feedback represents the turns chosen by X5.
                     self._commanded_joint_angles = self._check_joints(self.joint_angles, feedback=True)
-                self.last_motion_completed = True
+                with self._sdk_lock:
+                    if not self._cancelled.is_set():
+                        self.last_motion_completed = True
+                        self._moving = False
+                        return
+                self._raise_cancelled()
+            except TopstarProcessInterrupted:
+                self._commanded_joint_angles = self._commanded_pose = None
+                raise
             except BaseException as exc:
                 self._commanded_joint_angles = None
                 self._commanded_pose = None
@@ -660,6 +706,7 @@ class TopstarController(RobotController):
             self._servo_timeout = watchdog_timeout
             self._servo_deadline = None
             self._servo_error = None
+            self._revoke_process_stop()
             self._servo_active = True
             event = threading.Event()
             self._servo_watchdog_stop = event
@@ -764,16 +811,41 @@ class TopstarController(RobotController):
 
         self._servo_motion(build)
 
+    def _raise_cancelled(self):
+        # A process monitor must finish its native stop and readback before
+        # the motion owner can treat this as a confirmed process interruption.
+        # Never wait while holding the SDK lock needed by those readbacks.
+        with self._sdk_lock:
+            pending = self._process_stop
+        if pending is not None:
+            if pending.done.wait(self._state_timeout + self._poll_interval):
+                with self._sdk_lock:
+                    if self._process_stop is pending:
+                        raise TopstarProcessInterrupted(pending.ticket)
+        raise TopstarMotionError("Motion cancelled by stop/abort/close")
+
+    def _move_state(self):
+        # Observe cancellation in the same critical section as the SDK poll.
+        # A missing command before the monitor's abort remains a native fault.
+        with self._sdk_lock:
+            if not self._cancelled.is_set():
+                status = self._call("get_cur_move_state")
+                if not self._cancelled.is_set():
+                    if status not in (0, 1):
+                        self._revoke_process_stop()
+                    return status
+        self._raise_cancelled()
+
     def _wait_motion(self):
         deadline = time.monotonic() + self._move_timeout
         while True:
             if self._cancelled.is_set():
-                raise TopstarMotionError("Motion cancelled by stop/abort/close")
+                self._raise_cancelled()
             if time.monotonic() >= deadline:
                 raise TopstarTimeoutError("X5 motion timed out after {} s".format(self._move_timeout))
             state = self.system_state
             self._check_health(state, motion=True)
-            status = self._call("get_cur_move_state")
+            status = self._move_state()
             if status == 2:
                 raise TopstarMotionError("X5 motion was not found (queue cleared or command lost)")
             if status not in (0, 1):
@@ -794,17 +866,38 @@ class TopstarController(RobotController):
                 else:
                     final = self.system_state
                     self._check_health(final, motion=True)
-                    if (self._call("get_cur_move_state") != 1 or
-                            final.in_pos != 1 or final.cmd_queue != 0 or self._cancelled.is_set()):
+                    if self._move_state() != 1 or final.in_pos != 1 or final.cmd_queue != 0:
                         raise TopstarMotionError("X5 completion was invalidated before confirmation")
                     if time.monotonic() >= deadline:
                         raise TopstarTimeoutError("X5 completion exceeded move_timeout")
                     return
             time.sleep(min(self._poll_interval, max(0.0, deadline - time.monotonic())))
 
-    def _halt(self, method):
+    @contextmanager
+    def _stopping(self):
+        # Announce a competing stop before waiting for the SDK lock. This
+        # also covers a stop requested during the last acknowledgement read.
+        with self._stop_notice:
+            self._stops_pending += 1
+        try:
+            yield
+        finally:
+            with self._stop_notice:
+                self._stops_pending -= 1
+
+    def _halt(self, method, *, process=None):
+        with self._stopping():
+            self._send_halt(method, process)
+
+    def _send_halt(self, method, process):
         with self._sdk_lock:
             was_servo = self._servo_active or self._servo_deadline is not None
+            if (process is not None and self._process_owner is not None
+                    and not self._cancelled.is_set() and not was_servo and self._servo_error is None
+                    and (self._moving or not self._command_lock.locked()) and self._stops_pending == 1):
+                self._process_stop = process
+            else:
+                self._revoke_process_stop()
             self._servo_active = False
             self._servo_deadline = None
             self._servo_watchdog_stop.set()
@@ -820,6 +913,9 @@ class TopstarController(RobotController):
             if state.in_pos == 1 and state.cmd_queue == 0:
                 if was_servo:
                     self._moving = False
+                if process is not None and not self._idle(state):
+                    with self._sdk_lock:
+                        self._revoke_process_stop()
                 return
             if time.monotonic() >= deadline:
                 raise TopstarTimeoutError("X5 {} sent, but axes/queue did not confirm stopped".format(method))
@@ -833,6 +929,60 @@ class TopstarController(RobotController):
         """Stop all cabinet actions and latch further submissions off."""
         self._halt("abort")
 
+    def interrupt_process(self):
+        """Abort immediately. Return a one-use ticket only for an eligible local session.
+
+        Called by the independent process monitor. No session or sensor checks
+        may delay the native abort. A ticket never authorizes motion by itself.
+        """
+        process = _ProcessStop()
+        try:
+            self._halt("abort", process=process)
+        except BaseException:
+            with self._sdk_lock:
+                self._revoke_process_stop()
+                process.done.set()
+            raise
+        with self._sdk_lock, self._stop_notice:
+            if self._stops_pending:
+                self._revoke_process_stop()
+            process.done.set()
+            return process.ticket if self._process_stop is process else None
+
+    def acknowledge_process_stop(self, ticket):
+        """Acknowledge one confirmed process stop using feedback only.
+
+        The session owner must independently establish that the process is
+        safe to recover. This method never changes the cabinet or its mode.
+        """
+        with self._exclusive():
+            with self._sdk_lock:
+                process = self._process_stop
+                if (process is None or process.ticket is not ticket or not process.done.is_set()
+                        or self._process_owner is not threading.current_thread()
+                        or not self._cancelled.is_set() or self._moving or self._servo_active
+                        or self._servo_error is not None or self._handle is None):
+                    raise TopstarStateError("No matching confirmed process stop for this motion owner")
+            try:
+                if self._require_idle(motion=True).mode != 100:
+                    raise TopstarStateError("Process stop requires AUTOCMD")
+                joints = self._check_joints(self.joint_angles, feedback=True)
+                pose = self.pose
+                with self._sdk_lock:
+                    state = self._require_idle(motion=True)
+                    with self._stop_notice:
+                        if state.mode != 100 or self._process_stop is not process or self._stops_pending:
+                            raise TopstarStateError("Process stop invalidated by a stop or cabinet change")
+                        self._commanded_joint_angles = joints
+                        self._commanded_pose = pose
+                        self._process_stop = None
+                        self._cancelled.clear()
+                        self.last_motion_completed = None
+            except BaseException:
+                with self._sdk_lock:
+                    self._revoke_process_stop()
+                raise
+
     def disable_servo(self):
         """Confirm stop and servo-off after a blocking command has returned.
 
@@ -841,9 +991,10 @@ class TopstarController(RobotController):
         """
         from cri.topstar.sdk_session import disable_servo
 
-        with self._exclusive(), self._sdk_lock:
+        with self._stopping(), self._exclusive(), self._sdk_lock:
             if self._handle is None:
                 raise TopstarStateError("X5 controller is disconnected")
+            self._revoke_process_stop()
             self._stop_generation += 1
             self._cancelled.set()
             self._servo_active = False
@@ -868,9 +1019,10 @@ class TopstarController(RobotController):
         disconnect has still been attempted.
         """
         error = None
-        with self._sdk_lock:
+        with self._stopping(), self._sdk_lock:
             if self._handle is None:
                 return
+            self._revoke_process_stop()
             self._stop_generation += 1
             self._cancelled.set()
             self._servo_active = False

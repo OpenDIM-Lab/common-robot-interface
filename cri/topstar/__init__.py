@@ -2,10 +2,10 @@
 
 from .topstar_controller import (
     TopstarController, TopstarError, TopstarSDKError, TopstarStateError,
-    TopstarMotionError, TopstarTargetError, TopstarTimeoutError,
+    TopstarMotionError, TopstarProcessInterrupted, TopstarTargetError, TopstarTimeoutError,
 )
 
 __all__ = [
     "TopstarController", "TopstarError", "TopstarSDKError", "TopstarStateError",
-    "TopstarMotionError", "TopstarTargetError", "TopstarTimeoutError",
+    "TopstarMotionError", "TopstarProcessInterrupted", "TopstarTargetError", "TopstarTimeoutError",
 ]
